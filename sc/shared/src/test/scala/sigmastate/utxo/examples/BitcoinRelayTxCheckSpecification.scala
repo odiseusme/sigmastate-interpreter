@@ -39,6 +39,14 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     "00000020a82ff9c62e69a6cbed277b7f2a9ac9da3c7133a59a6305000000000000000000f6cd5708a6ba38d8501502b5b4e5b93627e8dcc9bd13991894c6e04ade262aa99582815c505b2e17479a751b"
   private val mainnetHeader566093Hex =
     "00000020b45e33a345ad08ad2902cdd4101632fcbec009694b0c2500000000000000000016c99a795d8e0105d86f361341c7858d223fac261718bd608052822c5b4ae3cfd782815c505b2e17a56bb90b"
+  // Bitcoin mainnet block 566094 (canonical hash 0000000000000000000c9ed898ad11d40b030b2e384879da8c70826b2e533b09).
+  // Added to form the real 566092 -> 566093 -> 566094 chain required by the pinned
+  // producer/consumer regression: transition 2 must decode the record transition 1 inserted.
+  // Same difficulty period as 566092/566093 (no retarget boundary).
+  private val mainnetHeader566094Hex =
+    "00000020eccfa71bfa8a562fb464d312396f3fe99ac1ed3d403923000000000000000000ceb1f9869ce11ae60d3d912a0e0aaf8ef79f1f0b3b813bab63a435ea718908b13e8a815c505b2e17454d01eb"
+  private val mainnetHeader566094CanonicalHash =
+    "0000000000000000000c9ed898ad11d40b030b2e384879da8c70826b2e533b09"
   private val mainnetHeader562464Hex =
     "00000020ae55d7640b738e1c16091cc73666526e7fa12af66c0419000000000000000000f7825fe0714275fe54521f66e898cf743ed43dd93f185cb628df995823e4ee2d7d58605c886f2e176d085a4c"
   private val mainnetHeader564479Hex =
@@ -223,6 +231,77 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val suffix = h2Work.toByteArray
     new BigInteger(suffix) shouldBe h2Work
     suffix.length should (be >= 1 and be <= 32)
+  }
+
+  property("a canonical cumulative-work record written by one transition is decoded as the next transition's parent") {
+    val h2Bytes = fromHex(mainnetHeader566093Hex)
+    val h3Bytes = fromHex(mainnetHeader566094Hex)
+
+    // The added header certifies itself inside the suite: canonical hash, parent linkage to
+    // 566093, unchanged difficulty period, and valid proof of work.
+    Base16.encode(doubleSha256(h3Bytes).reverse) shouldBe mainnetHeader566094CanonicalHash
+    h3Bytes.slice(4, 36) shouldBe doubleSha256(h2Bytes)
+    h3Bytes.slice(72, 76) shouldBe h2Bytes.slice(72, 76)
+    relayPowHitIsBelowTarget(h3Bytes) shouldBe true
+
+    // 2^87 is exactly 0x80 followed by ten zero bytes, so its top magnitude byte is 0x80 and
+    // BigInteger.toByteArray is forced to prepend a 0x00 sign byte. h1's seed work is derived
+    // backwards from it, so h2's cumulative work still comes out of the real work calculation.
+    // Do not replace this with a rounder value whose top byte is below 0x80: the sign byte
+    // would vanish and the record encoding this test exists to pin would stop being exercised.
+    val h2CumWork = BigInteger.ONE.shiftLeft(87)
+    val h1CumWork = h2CumWork.subtract(blockWorkFromHeader(h2Bytes).bigInteger)
+
+    val h1 = HeaderFixture(hex = mainnetHeader566092Hex, height = 566092, cumulativeWork = h1CumWork)
+    val h2 = HeaderFixture(h2Bytes, h1.height + 1, h1.cumulativeWork.add(blockWorkFromHeader(h2Bytes).bigInteger))
+    h2.cumulativeWork shouldBe h2CumWork
+
+    val h2CumWorkBytes = h2CumWork.toByteArray
+    h2CumWorkBytes(0) shouldBe 0x00.toByte
+    (h2CumWorkBytes(1) & 0x80) shouldBe 0x80
+
+    // transition 1: append h2 onto tip h1, inserting h2's record into the all-headers tree
+    val bestChain1 = MutableAvl(Seq(h1.id -> h1.headerAndHeight), AvlTreeFlags.InsertOnly)
+    val h1Record = allHeadersRecord(h1, bestChain1.tree.digest.toArray, h1.cumulativeWork)
+    val allHeaders1 = MutableAvl(Seq(h1.id -> h1Record), AvlTreeFlags.InsertOnly)
+    val h1LookupProof = allHeaders1.lookupProof(h1.id)
+
+    val input1 = relayBox(bestChain1.tree, allHeaders1.tree, h1.height, h1.id, h1.cumulativeWork)
+    val bestChain1Before = bestChain1.tree
+    val bestInsertProof1 = bestChain1.insertProof(h2.id, h2.headerAndHeight)
+    val bestChain1After = bestChain1.tree
+    val h2Record = allHeadersRecord(h2, bestChain1After.digest.toArray, h2.cumulativeWork)
+    val allHeadersInsertProof1 = allHeaders1.insertProof(h2.id, h2Record)
+    val allHeaders1After = allHeaders1.tree
+    val output1 = relayCandidate(bestChain1After, allHeaders1After, h2.height, h2.id, h2.cumulativeWork)
+
+    relayProves(input1, output1, relayContextVars(h2.bytes, bestInsertProof1, h1LookupProof, bestChain1Before,
+      bestInsertProof1, allHeadersInsertProof1)) shouldBe true
+
+    // the record the contract wrote carries the canonical encoding, sign byte included
+    h2Record.drop(121) shouldBe h2CumWorkBytes
+    h2Record.length shouldBe 121 + h2CumWorkBytes.length
+
+    // transition 2: replay both records into the parent state and append h3 onto tip h2
+    val h3 = HeaderFixture(h3Bytes, h2.height + 1, h2.cumulativeWork.add(blockWorkFromHeader(h3Bytes).bigInteger))
+    val bestChain2 = MutableAvl(Seq(h1.id -> h1.headerAndHeight, h2.id -> h2.headerAndHeight), AvlTreeFlags.InsertOnly)
+    val allHeaders2 = MutableAvl(Seq(h1.id -> h1Record, h2.id -> h2Record), AvlTreeFlags.InsertOnly)
+
+    // authenticated continuity: transition 2 starts from the exact state transition 1 committed to
+    allHeaders2.tree.digest.toArray shouldBe allHeaders1After.digest.toArray
+    bestChain2.tree.digest.toArray shouldBe bestChain1After.digest.toArray
+
+    val h2LookupProof = allHeaders2.lookupProof(h2.id)
+    val input2 = relayBox(bestChain2.tree, allHeaders2.tree, h2.height, h2.id, h2.cumulativeWork)
+    val bestChain2Before = bestChain2.tree
+    val bestInsertProof2 = bestChain2.insertProof(h3.id, h3.headerAndHeight)
+    val bestChain2After = bestChain2.tree
+    val allHeadersInsertProof2 = allHeaders2.insertProof(h3.id,
+      allHeadersRecord(h3, bestChain2After.digest.toArray, h3.cumulativeWork))
+    val output2 = relayCandidate(bestChain2After, allHeaders2.tree, h3.height, h3.id, h3.cumulativeWork)
+
+    relayProves(input2, output2, relayContextVars(h3.bytes, bestInsertProof2, h2LookupProof, bestChain2Before,
+      bestInsertProof2, allHeadersInsertProof2)) shouldBe true
   }
 
   property("BtcRelay rejects switching to a lower-work branch") {
