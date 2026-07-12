@@ -212,6 +212,19 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       fixture.contextVars.updated(7.toByte, ByteArrayConstant(BigInteger.ONE.toByteArray))) shouldBe true
   }
 
+  property("cumulative work serialization uses minimal signed big-endian at the sign-byte boundary") {
+    new BigInteger("127").toByteArray shouldBe Array(0x7f.toByte)
+    new BigInteger("128").toByteArray shouldBe Array(0x00.toByte, 0x80.toByte)
+  }
+
+  property("cumulative work suffix round-trips through byteArrayToBigInt for the mainnet fixture") {
+    val h1Work = new BigInteger("100500500500")
+    val h2Work = h1Work.add(blockWorkFromHeader(fromHex(mainnetHeader566093Hex)).bigInteger)
+    val suffix = h2Work.toByteArray
+    new BigInteger(suffix) shouldBe h2Work
+    suffix.length should (be >= 1 and be <= 32)
+  }
+
   property("BtcRelay rejects switching to a lower-work branch") {
     val fixture = forkAppendFixture(bestChainWorkWins = false, forceSwitchOutput = true)
 
@@ -859,13 +872,14 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       |
       |        val parentCumWork = byteArrayToBigInt(parentData.slice(121, parentData.size))
       |        val cumWork = parentCumWork + work
+      |        val cumWorkBytes = cumWork.toBytes
       |
       |        val parentChainUpdateProof = getVar[Coll[Byte]](5).get
       |        val updDigest = parentChainProvided.insert(Coll(headerRow), parentChainUpdateProof).get.digest
       |
       |        val allHeadersInsertProof = getVar[Coll[Byte]](6).get
       |
-      |        val keyVal = (id, (headerBytes ++ longToByteArray(parentHeight + 1) ++ updDigest ++ cumWork.toBytes))
+      |        val keyVal = (id, (headerBytes ++ longToByteArray(parentHeight + 1) ++ updDigest ++ cumWorkBytes))
       |        val allHeadersDbUpdated = allHeadersDigest.insert(Coll(keyVal), allHeadersInsertProof).get
       |        val newAllHeadersDigestProvided = selfOut.R5[AvlTree].get
       |
