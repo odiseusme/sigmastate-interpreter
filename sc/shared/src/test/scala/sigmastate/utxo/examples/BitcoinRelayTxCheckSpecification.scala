@@ -333,6 +333,108 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       bestInsertProof2, allHeadersInsertProof2)) shouldBe true
   }
 
+  property("a switch transition derives cumulative work from the decoded parent record, not the tip register") {
+    val h2Bytes = fromHex(mainnetHeader566093Hex)
+    val h3Bytes = fromHex(mainnetHeader566094Hex)
+
+    // Same sign-byte-crossing anchor as the chained producer/consumer test: 2^87 is 0x80 followed by
+    // ten zero bytes, so BigInteger.toByteArray must prepend a 0x00 sign byte. h1's work is derived
+    // backwards from it, so h2's cumulative work still comes out of the real work calculation.
+    val h2CumWork = BigInteger.ONE.shiftLeft(87)
+    val h2CumWorkBytes = h2CumWork.toByteArray
+    h2CumWorkBytes(0) shouldBe 0x00.toByte
+    (h2CumWorkBytes(1) & 0x80) shouldBe 0x80
+
+    val h1CumWork = h2CumWork.subtract(blockWorkFromHeader(h2Bytes).bigInteger)
+    h1CumWork.signum shouldBe 1
+    val h3CumWork = h2CumWork.add(blockWorkFromHeader(h3Bytes).bigInteger)
+
+    // The competing tip's cumulative work has to sit strictly inside (h2CumWork, h3CumWork): above
+    // h2's so appending h2 to the branch does not switch, below h3's so appending h3 does. That is
+    // what makes the tip register and the decoded parent work disagree at the switch. 10^22 is about
+    // 38% of one block's work here (~2.6 * 10^22), so it lands well inside the window rather than at
+    // an edge, and the assertions below fail loudly if either bound ever drifts past it.
+    val competingTipWork = h2CumWork.add(new BigInteger("10000000000000000000000"))
+    (h2CumWork.compareTo(competingTipWork) < 0) shouldBe true
+    (competingTipWork.compareTo(h3CumWork) < 0) shouldBe true
+
+    val h0 = HeaderFixture(hex = forkHeaderHex, height = 566092, cumulativeWork = competingTipWork)
+    val h1 = HeaderFixture(hex = mainnetHeader566092Hex, height = 566092, cumulativeWork = h1CumWork)
+    val h2 = HeaderFixture(h2Bytes, h1.height + 1, h1.cumulativeWork.add(blockWorkFromHeader(h2Bytes).bigInteger))
+    h2.cumulativeWork shouldBe h2CumWork
+    val h3 = HeaderFixture(h3Bytes, h2.height + 1, h2.cumulativeWork.add(blockWorkFromHeader(h3Bytes).bigInteger))
+    h3.cumulativeWork shouldBe h3CumWork
+
+    // transition 1: append h2 to the non-best branch. Its cumulative work loses to the competing
+    // tip, so the tip registers stay on h0 and only the all-headers tree grows.
+    val tipChain1 = MutableAvl(Seq(h0.id -> h0.headerAndHeight), AvlTreeFlags.InsertOnly)
+    val branchChain1 = MutableAvl(Seq(h1.id -> h1.headerAndHeight), AvlTreeFlags.InsertOnly)
+    val h1Record = allHeadersRecord(h1, branchChain1.tree.digest.toArray, h1.cumulativeWork)
+    val h0Record = allHeadersRecord(h0, tipChain1.tree.digest.toArray, h0.cumulativeWork)
+    val allHeaders1 = MutableAvl(Seq(h1.id -> h1Record, h0.id -> h0Record), AvlTreeFlags.InsertOnly)
+    val h1LookupProof = allHeaders1.lookupProof(h1.id)
+
+    val input1 = relayBox(tipChain1.tree, allHeaders1.tree, h0.height, h0.id, h0.cumulativeWork)
+    val branchChain1Before = branchChain1.tree
+    val branchInsertProof1 = branchChain1.insertProof(h2.id, h2.headerAndHeight)
+    val branchChain1After = branchChain1.tree
+    val h2Record = allHeadersRecord(h2, branchChain1After.digest.toArray, h2.cumulativeWork)
+    val allHeadersInsertProof1 = allHeaders1.insertProof(h2.id, h2Record)
+    val allHeaders1After = allHeaders1.tree
+    val output1 = relayCandidate(tipChain1.tree, allHeaders1After, h0.height, h0.id, h0.cumulativeWork)
+
+    // var 2 carries the branch insert proof as a placeholder: prevBlockId is h1, the tip is h0, so
+    // the contract takes the else-arm of validTipUpdate and never evaluates it.
+    relayProves(input1, output1, relayContextVars(h2.bytes, branchInsertProof1, h1LookupProof,
+      branchChain1Before, branchInsertProof1, allHeadersInsertProof1)) shouldBe true
+
+    h2Record.drop(121) shouldBe h2CumWorkBytes
+
+    // transition 2's parent state is transition 1's post-state, replayed insert for insert
+    val allHeaders2 = MutableAvl(
+      Seq(h1.id -> h1Record, h0.id -> h0Record, h2.id -> h2Record), AvlTreeFlags.InsertOnly)
+    val branchChain2 = MutableAvl(
+      Seq(h1.id -> h1.headerAndHeight, h2.id -> h2.headerAndHeight), AvlTreeFlags.InsertOnly)
+    val tipChain2 = MutableAvl(Seq(h0.id -> h0.headerAndHeight), AvlTreeFlags.InsertOnly)
+
+    allHeaders2.tree.digest.toArray shouldBe allHeaders1After.digest.toArray
+    branchChain2.tree.digest.toArray shouldBe branchChain1After.digest.toArray
+    tipChain2.tree.digest.toArray shouldBe tipChain1.tree.digest.toArray
+
+    // transition 2: append h3 to the branch. The tip register still says h0 / competingTipWork, so
+    // the only source for the new cumulative work is the record transition 1 wrote for h2.
+    // The contract builds the row it inserts into the branch chain as header ++ (tipHeight + 1),
+    // not header ++ (parentHeight + 1) -- only the all-headers record uses the parent's height. The
+    // fork fixture cannot see the difference because its fork tip and its branch parent share height
+    // 566092. Here the tip stays frozen on h0 (566092) while the branch advances to 566094, so the
+    // two diverge and the branch row must be built the way the contract builds it, or updDigest --
+    // and with it the whole switch -- would not match for reasons unrelated to cumulative work.
+    val h3BranchRow = h3.bytes ++ longToBytes((h0.height + 1).toLong)
+    val h2LookupProof = allHeaders2.lookupProof(h2.id)
+    val input2 = relayBox(tipChain2.tree, allHeaders2.tree, h0.height, h0.id, h0.cumulativeWork)
+    val branchChain2Before = branchChain2.tree
+    val branchInsertProof2 = branchChain2.insertProof(h3.id, h3BranchRow)
+    val branchChain2After = branchChain2.tree
+    val allHeadersInsertProof2 = allHeaders2.insertProof(h3.id,
+      allHeadersRecord(h3, branchChain2After.digest.toArray, h3.cumulativeWork))
+    val allHeaders2After = allHeaders2.tree
+    val contextVars2 = relayContextVars(h3.bytes, branchInsertProof2, h2LookupProof, branchChain2Before,
+      branchInsertProof2, allHeadersInsertProof2)
+
+    val output2 = relayCandidate(branchChain2After, allHeaders2After, h3.height, h3.id, h3.cumulativeWork)
+    relayProves(input2, output2, contextVars2) shouldBe true
+
+    // Negative control: what a regression substituting the tip register for the decoded parent work
+    // would produce. Everything else about the transition is identical, so the only check that can
+    // reject it is R8 == parentCumWork + work. Input state, proofs and context vars are reused as-is:
+    // relayProves builds a fresh prover and verifier per call and never touches the AVL provers, and
+    // no further insert is replayed here.
+    val tipDerivedWork = h0.cumulativeWork.add(blockWorkFromHeader(h3Bytes).bigInteger)
+    (tipDerivedWork.compareTo(h3.cumulativeWork) != 0) shouldBe true
+    val regressedOutput = relayCandidate(branchChain2After, allHeaders2After, h3.height, h3.id, tipDerivedWork)
+    relayProves(input2, regressedOutput, contextVars2) shouldBe false
+  }
+
   property("BtcRelay rejects switching to a lower-work branch") {
     val fixture = forkAppendFixture(bestChainWorkWins = false, forceSwitchOutput = true)
 
