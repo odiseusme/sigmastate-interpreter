@@ -307,9 +307,14 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     relayProves(input1, output1, relayContextVars(h2.bytes, bestInsertProof1, h1LookupProof, bestChain1Before,
       bestInsertProof1, allHeadersInsertProof1)) shouldBe true
 
-    // the record the contract wrote carries the canonical encoding, sign byte included
+    // the committed record carries the canonical encoding, sign byte included: transition 1 can only
+    // succeed if the contract's inserted bytes match this independently constructed record (AVL digest equality).
     h2Record.drop(121) shouldBe h2CumWorkBytes
     h2Record.length shouldBe 121 + h2CumWorkBytes.length
+    h2Record.slice(0, 80) shouldBe h2.bytes
+    h2Record.slice(80, 88) shouldBe longToBytes(h2.height.toLong)
+    h2Record.slice(88, 121) shouldBe bestChain1After.digest.toArray
+    bestChain1After.digest.toArray.length shouldBe 33
 
     // transition 2: replay both records into the parent state and append h3 onto tip h2
     val h3 = HeaderFixture(h3Bytes, h2.height + 1, h2.cumulativeWork.add(blockWorkFromHeader(h3Bytes).bigInteger))
@@ -914,6 +919,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       |      small.toBytes == fromBase16("7f") &&
       |      boundary.toBytes == fromBase16("0080") &&
       |      byteArrayToBigInt(boundary.toBytes) == boundary &&
+      |      fixtureWork.toBytes == fromBase16("0585bbbfd457faf84aa4") &&
       |      byteArrayToBigInt(fixtureWork.toBytes) == fixtureWork
       |    )
       |}""".stripMargin
