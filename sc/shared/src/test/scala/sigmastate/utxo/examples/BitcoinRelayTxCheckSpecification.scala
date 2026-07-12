@@ -205,11 +205,11 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     relayProves(fixture.input, fixture.output, fixture.contextVars) shouldBe false
   }
 
-  property("BtcRelay rejects wrong cumulative work bytes") {
+  property("BtcRelay ignores a supplied cumulative work var") {
     val fixture = bestChainAppendFixture()
 
     relayProves(fixture.input, fixture.output,
-      fixture.contextVars.updated(7.toByte, ByteArrayConstant(BigInteger.ONE.toByteArray))) shouldBe false
+      fixture.contextVars.updated(7.toByte, ByteArrayConstant(BigInteger.ONE.toByteArray))) shouldBe true
   }
 
   property("BtcRelay rejects switching to a lower-work branch") {
@@ -425,7 +425,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       relayTokens = relayTokens, ergoTree = outputErgoTree)
 
     RelayFixture(input, output, relayContextVars(h2.bytes, bestInsertProof, parentLookupProof, parentChainProvided, bestInsertProof,
-      allHeadersInsertProof, h2.cumulativeWork))
+      allHeadersInsertProof))
   }
 
   private def forkAppendFixture(
@@ -463,7 +463,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       else relayCandidate(outputBestChain, allHeaders.tree, h0.height, h0.id, h0.cumulativeWork)
 
     RelayFixture(input, output, relayContextVars(h2.bytes, h1BestInsertProof, parentLookupProof, h1BestChainBefore,
-      h1BestInsertProof, allHeadersInsertProof, h2.cumulativeWork))
+      h1BestInsertProof, allHeadersInsertProof))
   }
 
   private def retargetAppendFixture(anchorHeight: Int = 562464): RelayFixture = {
@@ -497,7 +497,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val output = relayCandidate(bestChainAfter, allHeaders.tree, next.height, next.id, next.cumulativeWork)
 
     RelayFixture(input, output, relayContextVars(next.bytes, bestInsertProof, parentLookupProof, bestChainBefore, bestInsertProof,
-      allHeadersInsertProof, next.cumulativeWork, retargetAnchorId = Some(anchor.id), retargetAnchorProof = Some(retargetAnchorProof)))
+      allHeadersInsertProof, retargetAnchorId = Some(anchor.id), retargetAnchorProof = Some(retargetAnchorProof)))
   }
 
   private def txCheckFixture(
@@ -547,7 +547,6 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       parentChain: CAvlTree,
       parentChainInsertProof: Array[Byte],
       allHeadersInsertProof: Array[Byte],
-      cumulativeWork: BigInteger,
       retargetAnchorId: Option[Array[Byte]] = None,
       retargetAnchorProof: Option[Array[Byte]] = None): Map[Byte, EvaluatedValue[_ <: SType]] = {
     val base = Map(
@@ -556,8 +555,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       3.toByte -> ByteArrayConstant(parentLookupProof),
       4.toByte -> AvlTreeConstant(parentChain),
       5.toByte -> ByteArrayConstant(parentChainInsertProof),
-      6.toByte -> ByteArrayConstant(allHeadersInsertProof),
-      7.toByte -> ByteArrayConstant(cumulativeWork.toByteArray))
+      6.toByte -> ByteArrayConstant(allHeadersInsertProof))
     base ++ retargetAnchorId.map(8.toByte -> ByteArrayConstant(_)) ++
       retargetAnchorProof.map(9.toByte -> ByteArrayConstant(_))
   }
@@ -866,9 +864,8 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       |        val updDigest = parentChainProvided.insert(Coll(headerRow), parentChainUpdateProof).get.digest
       |
       |        val allHeadersInsertProof = getVar[Coll[Byte]](6).get
-      |        val cumWorkProvided = getVar[Coll[Byte]](7).get
       |
-      |        val keyVal = (id, (headerBytes ++ longToByteArray(parentHeight + 1) ++ updDigest ++ cumWorkProvided))
+      |        val keyVal = (id, (headerBytes ++ longToByteArray(parentHeight + 1) ++ updDigest ++ cumWork.toBytes))
       |        val allHeadersDbUpdated = allHeadersDigest.insert(Coll(keyVal), allHeadersInsertProof).get
       |        val newAllHeadersDigestProvided = selfOut.R5[AvlTree].get
       |
@@ -876,7 +873,6 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       |                                    parentChainProvided.enabledOperations == bestChainDigest.enabledOperations &&
       |                                    parentChainProvided.keyLength == bestChainDigest.keyLength &&
       |                                    parentChainProvided.valueLengthOpt == bestChainDigest.valueLengthOpt &&
-      |                                    cumWork == byteArrayToBigInt(cumWorkProvided) &&
       |                                    allHeadersDbUpdated == newAllHeadersDigestProvided &&
       |                                    newAllHeadersDigestProvided.enabledOperations == allHeadersDigest.enabledOperations &&
       |                                    newAllHeadersDigestProvided.keyLength == allHeadersDigest.keyLength &&
