@@ -253,6 +253,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val h2CumWork = BigInteger.ONE.shiftLeft(87)
     h2CumWork.signum shouldBe 1
     val h1CumWork = h2CumWork.subtract(blockWorkFromHeader(h2Bytes).bigInteger)
+    h1CumWork.signum shouldBe 1
 
     val h1 = HeaderFixture(hex = mainnetHeader566092Hex, height = 566092, cumulativeWork = h1CumWork)
     val h2 = HeaderFixture(h2Bytes, h1.height + 1, h1.cumulativeWork.add(blockWorkFromHeader(h2Bytes).bigInteger))
