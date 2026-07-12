@@ -59,6 +59,9 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
   private val expectedHeader566093Work = BigInt("26078778141331078011536")
   private val bitcoinPowLimit = BigInt("26959535291011309493156476344723991336010898738574164086137773096960")
   private val targetTimespanSeconds = 1209600L
+  // Seed cumulative work carried by the parent tip of the mainnet fixtures, shared so the pinned
+  // cumulative-work test and the fixtures that produce it cannot drift apart.
+  private val fixtureSeedWork = new BigInteger("100500500500")
 
   private lazy val btcRelayTree = compileV6(btcRelayScript)
   private lazy val btcTxCheckTree = compileV6(btcTxCheckScript)
@@ -225,11 +228,34 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     new BigInteger("128").toByteArray shouldBe Array(0x00.toByte, 0x80.toByte)
   }
 
-  property("cumulative work suffix round-trips through byteArrayToBigInt for the mainnet fixture") {
-    val h1Work = new BigInteger("100500500500")
-    val h2Work = h1Work.add(blockWorkFromHeader(fromHex(mainnetHeader566093Hex)).bigInteger)
+  property("V6 BigInt.toBytes and byteArrayToBigInt satisfy the sign-byte vectors in-interpreter") {
+    // The same vectors the JVM-level tests pin, asserted by the V6 interpreter itself: the relay
+    // record encoding depends on BigInt.toBytes agreeing with BigInteger.toByteArray, sign byte
+    // included, and on byteArrayToBigInt inverting it.
+    val tree = compileV6(bigIntBytesScript)
+    val box = testBox(relayBoxValue, tree, creationHeight = 0)
+    val tx = new ErgoLikeTransaction(
+      IndexedSeq(Input(box.id, ProverResult(Array.emptyByteArray, ContextExtension.empty))),
+      IndexedSeq.empty,
+      IndexedSeq(box.toCandidate))
+    val ctx = ErgoLikeContextTesting(
+      currentHeight = 0,
+      lastBlockUtxoRoot = sigma.data.AvlTreeData.dummy,
+      minerPubkey = ErgoLikeContextTesting.dummyPubkey,
+      boxesToSpend = IndexedSeq(box),
+      tx,
+      self = box,
+      activatedVersion = V6SoftForkVersion)
+
+    proveAndVerify(tree, ctx, Map.empty) shouldBe true
+  }
+
+  property("cumulative work of the mainnet fixture is pinned with its canonical bytes") {
+    val h2Work = fixtureSeedWork.add(blockWorkFromHeader(fromHex(mainnetHeader566093Hex)).bigInteger)
+    h2Work shouldBe new BigInteger("26078778141431578512036")
     h2Work.signum shouldBe 1
     val suffix = h2Work.toByteArray
+    suffix shouldBe fromHex("0585bbbfd457faf84aa4")
     new BigInteger(suffix) shouldBe h2Work
     suffix.length should (be >= 1 and be <= 32)
   }
@@ -490,7 +516,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val h1 = HeaderFixture(
       hex = mainnetHeader566092Hex,
       height = 566092,
-      cumulativeWork = new BigInteger("100500500500"))
+      cumulativeWork = fixtureSeedWork)
     val h2Work = declaredBlockWork.getOrElse(blockWorkFromHeader(newHeaderBytes).bigInteger)
     val h2 = HeaderFixture(
       bytes = newHeaderBytes,
@@ -530,7 +556,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val h0 = HeaderFixture(
       hex = forkHeaderHex,
       height = 566092,
-      cumulativeWork = if (bestChainWorkWins) new BigInteger("100500500500") else new BigInteger("100500500500000000000000"))
+      cumulativeWork = if (bestChainWorkWins) fixtureSeedWork else new BigInteger("100500500500000000000000"))
     val h1 = HeaderFixture(
       hex = mainnetHeader566092Hex,
       height = 566092,
@@ -569,7 +595,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     val parent = HeaderFixture(
       hex = mainnetHeader564479Hex,
       height = 564479,
-      cumulativeWork = new BigInteger("100500500500"))
+      cumulativeWork = fixtureSeedWork)
     val nextBytes = fromHex(mainnetHeader564480Hex)
     val next = HeaderFixture(
       bytes = nextBytes,
@@ -775,6 +801,21 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
   private def fromHex(hex: String): Array[Byte] =
     Base16.decode(hex).get
 
+  private val bigIntBytesScript: String =
+    """{
+      |    // 127 is the largest magnitude that fits without a sign byte; 128 forces a 0x00 prefix.
+      |    val small = bigInt("127")
+      |    val boundary = bigInt("128")
+      |    val fixtureWork = bigInt("26078778141431578512036")
+      |
+      |    sigmaProp(
+      |      small.toBytes == fromBase16("7f") &&
+      |      boundary.toBytes == fromBase16("0080") &&
+      |      byteArrayToBigInt(boundary.toBytes) == boundary &&
+      |      byteArrayToBigInt(fixtureWork.toBytes) == fixtureWork
+      |    )
+      |}""".stripMargin
+
   private val btcRelayScript: String =
     """{
       |    // registers:
@@ -792,7 +833,6 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
       |    // #4 - parent header's best chain digest
       |    // #5 - parent header's best chain insert proof
       |    // #6 - all headers insert proof
-      |    // #7 - new header's cumulative work as byte array
       |    // #8 - retarget-period anchor header id, only when new height is divisible by 2016
       |    // #9 - retarget-period anchor lookup proof, only when new height is divisible by 2016
       |
