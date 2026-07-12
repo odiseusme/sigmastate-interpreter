@@ -228,6 +228,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
   property("cumulative work suffix round-trips through byteArrayToBigInt for the mainnet fixture") {
     val h1Work = new BigInteger("100500500500")
     val h2Work = h1Work.add(blockWorkFromHeader(fromHex(mainnetHeader566093Hex)).bigInteger)
+    h2Work.signum shouldBe 1
     val suffix = h2Work.toByteArray
     new BigInteger(suffix) shouldBe h2Work
     suffix.length should (be >= 1 and be <= 32)
@@ -250,6 +251,7 @@ class BitcoinRelayTxCheckSpecification extends CompilerTestingCommons with Compi
     // Do not replace this with a rounder value whose top byte is below 0x80: the sign byte
     // would vanish and the record encoding this test exists to pin would stop being exercised.
     val h2CumWork = BigInteger.ONE.shiftLeft(87)
+    h2CumWork.signum shouldBe 1
     val h1CumWork = h2CumWork.subtract(blockWorkFromHeader(h2Bytes).bigInteger)
 
     val h1 = HeaderFixture(hex = mainnetHeader566092Hex, height = 566092, cumulativeWork = h1CumWork)
